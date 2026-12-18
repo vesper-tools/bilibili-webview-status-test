@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B 站登录状态与三连检测</title>
+  <style>
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>B 站登录状态与三连检测</h1>
+  <p>页面来源 <code id="origin"></code></p>
+  <p>请求由当前浏览器或 WebView 发出，凭证是否随请求发送由浏览器决定。原始响应仅在此页显示。</p>
+
+  <form id="check-form">
+    <label for="bvid">BV 号</label>
+    <input id="bvid" required spellcheck="false" autocomplete="off" autocapitalize="off"
+           placeholder="BV1xx411c7mD">
+    <button type="submit">检测登录和三连</button>
+    <button type="button" id="check-login">仅检测登录</button>
+  </form>
+
+  <section>
+    <h2>登录状态</h2>
+    <p id="login-state" role="status">尚未检测</p>
+    <details>
+      <summary>登录接口诊断与原始响应</summary>
+      <pre id="nav-diagnostics">尚未请求</pre>
+    </details>
+  </section>
+  <section>
+    <h2>三连状态</h2>
+    <p id="relation-state" role="status">尚未检测</p>
+    <dl>
+      <dt>点赞</dt><dd id="like">未知</dd>
+      <dt>投币</dt><dd id="coin">未知</dd>
+      <dt>收藏</dt><dd id="favorite">未知</dd>
+    </dl>
+    <details>
+      <summary>三连接口诊断与原始响应</summary>
+      <pre id="relation-diagnostics">尚未请求</pre>
+    </details>
+  </section>
+
+  <script>
+    "use strict";
+
+    const apiOrigin = "https://api.bilibili.com";
+    const form = document.getElementById("check-form");
+    const input = document.getElementById("bvid");
+    const loginButton = document.getElementById("check-login");
+    const buttons = form.querySelectorAll("button");
+
+    function show(id, value) {
+      document.getElementById(id).textContent = value;
+    }
+
+    show("origin", location.origin === "null" ? "null（本地文件或不透明来源）" : location.origin);
+
+    async function query(path, diagnosticsId) {
+      const url = new URL(path, apiOrigin);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      let response;
+      let raw;
+      let payload;
+      let issue = "";
+      show(diagnosticsId, `GET ${url}\n等待响应…`);
+
+      try {
+        response = await fetch(url, {
+          mode: "cors",
+          credentials: "include",
+          cache: "no-store",
+          signal: controller.signal
+        });
+        raw = await response.text();
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          issue = "接口异常：响应不是有效 JSON。";
+        }
+        if (!response.ok) {
+          issue = `接口异常：HTTP ${response.status}。`;
+        } else if (!issue) {
+          if (payload?.code === -101) {
+            issue = "未登录：接口返回 -101。";
+          } else if (payload?.code !== 0) {
+            issue = "接口异常：业务码非 0 或缺失。";
+          }
+        }
+      } catch (error) {
+        if (controller.signal.aborted) {
+          issue = "请求超时（10 秒）。";
+        } else if (response) {
+          issue = "接口异常：响应正文读取失败。";
+        } else {
+          issue = "响应不可读：可能是 CORS、网络故障或 WebView 策略。可在开发者工具的控制台确认是否为 CORS。";
+        }
+        issue += `\n${error.name}: ${error.message}`;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const http = response
+        ? [response.status, response.statusText].filter(Boolean).join(" ")
+        : "不可读";
+      const apiMessage = payload?.message ?? payload?.msg ?? "—";
+      show(diagnosticsId, [
+        `GET ${url}`,
+        `HTTP 状态：${http}`,
+        `业务码：${payload?.code ?? "—"}`,
+        `接口消息：${apiMessage}`,
+        `诊断：${issue || "响应可读"}`,
+        "",
+        "原始响应：",
+        raw === undefined ? "不可读" : raw || "（空响应）"
+      ].join("\n"));
+
+      return {
+        data: issue ? undefined : payload.data,
+        unauthenticated: response?.ok && payload?.code === -101,
+        issue: issue.split("\n")[0]
+      };
+    }
+
+    function flag(value, positive, negative) {
+      if (value === true || value === 1) return positive;
+      if (value === false || value === 0) return negative;
+      return "未知";
+    }
+
+    async function checkLogin() {
+      const result = await query("/x/web-interface/nav", "nav-diagnostics");
+      const isLogin = result.data?.isLogin;
+
+      if (isLogin === true) {
+        show("login-state", "已登录：登录接口识别到当前请求的登录态。");
+        return true;
+      }
+      if (result.unauthenticated || isLogin === false) {
+        show("login-state", "未登录：本次请求未被接口识别为已登录。");
+        return false;
+      }
+      show("login-state", result.issue || "接口异常：缺少有效的 data.isLogin。");
+      return undefined;
+    }
+
+    async function checkRelation(bvid, loginCheck) {
+      const params = new URLSearchParams({ bvid });
+      const result = await query(`/x/web-interface/archive/relation?${params}`, "relation-diagnostics");
+      const loggedIn = await loginCheck;
+
+      if (result.issue) {
+        show("relation-state", `${bvid} · ${result.issue}`);
+        return;
+      }
+      if (loggedIn !== true) {
+        show("relation-state", `${bvid} · 响应可读，当前登录态未确认，无法归属到当前用户。`);
+        return;
+      }
+
+      const like = flag(result.data?.like, "已点赞", "未点赞");
+      const favorite = flag(result.data?.favorite, "已收藏", "未收藏");
+      const coins = result.data?.coin;
+      let coin = "未知";
+      if (Number.isInteger(coins) && coins >= 0) {
+        coin = coins === 0 ? "未投币" : `已投币（${coins} 枚）`;
+      }
+      show("like", like);
+      show("coin", coin);
+      show("favorite", favorite);
+      const complete = ![like, coin, favorite].includes("未知");
+      show("relation-state", `${bvid} · ${complete ? "查询成功" : "接口异常：部分或全部互动字段缺失或无效。"}`);
+    }
+
+    async function run(bvid) {
+      for (const button of buttons) button.disabled = true;
+      show("login-state", "检测中…");
+      show("relation-state", bvid ? `${bvid} · 检测中…` : "尚未检测");
+      show("relation-diagnostics", "尚未请求");
+      for (const id of ["like", "coin", "favorite"]) show(id, "未知");
+      try {
+        const loginCheck = checkLogin();
+        if (bvid) {
+          await checkRelation(bvid, loginCheck);
+        } else {
+          await loginCheck;
+        }
+      } finally {
+        for (const button of buttons) button.disabled = false;
+      }
+    }
+
+    input.addEventListener("input", () => input.setCustomValidity(""));
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const bvid = input.value.trim();
+      if (!/^BV[0-9A-Za-z]{10}$/.test(bvid)) {
+        input.setCustomValidity("请输入以 BV 开头、后接 10 位字母或数字的视频号。");
+        input.reportValidity();
+        return;
+      }
+      run(bvid);
+    });
+    loginButton.addEventListener("click", () => run());
+  </script>
+</body>
+</html>
